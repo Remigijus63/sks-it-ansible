@@ -1,0 +1,97 @@
+---
+- name: MikroTik RouterOS Backup
+  hosts: mikrotik_group
+  gather_facts: no
+  vars:
+    backup_root: "./backups"
+
+  tasks:
+    - name: Set cleaned device/object names and backup timestamp
+      set_fact:
+        # Pašaliname tarpus iš failų pavadinimų ir katalogų (MikroTik to nemėgsta, o ir lokaliai geriau be tarpų)
+        clean_device: "{{ (device_name | default(inventory_hostname)) | replace(' ', '_') }}"
+        clean_object: "{{ (object_name | default('unknown')) | replace(' ', '_') }}"
+        timestamp: "{{ lookup('pipe', 'date +%Y%m%d_%H%M%S') }}"
+      run_once: true
+
+    - name: Set backup filenames and folder paths
+      set_fact:
+        backup_name: "backup_{{ clean_device }}_{{ timestamp }}"
+        config_name: "config_{{ clean_device }}_{{ timestamp }}"
+        backup_folder: "{{ backup_root }}/{{ clean_object }}/{{ clean_device }}"
+      
+    - name: Set backup file paths
+      set_fact:
+        backup_file: "{{ backup_name }}.backup"
+        config_file: "{{ config_name }}.rsc"
+
+    - name: Create backup folder locally
+      delegate_to: localhost
+      file:
+        path: "{{ backup_folder }}"
+        state: directory
+
+    - name: Backup Logic Block
+      block:
+        - name: Generate system backup on MikroTik
+          community.routeros.command:
+            commands:
+              - "/system backup save name={{ backup_name }} dont-encrypt=yes"
+          register: backup_result
+
+        - name: Export configuration as RSC
+          community.routeros.command:
+            commands:
+              - "/export file={{ config_name }}"
+          register: export_result
+
+        - name: Wait for backup file to be ready
+          pause:
+            seconds: 5
+
+        - name: Fetch backup file from MikroTik
+          ansible.netcommon.net_get:
+            src: "{{ backup_file }}"
+            dest: "{{ backup_folder }}/{{ backup_file }}"
+          register: fetch_backup
+
+        - name: Fetch config file from MikroTik
+          ansible.netcommon.net_get:
+            src: "{{ config_file }}"
+            dest: "{{ backup_folder }}/{{ config_file }}"
+          register: fetch_config
+
+        - name: Remove backup files from MikroTik
+          community.routeros.command:
+            commands:
+              - "/file remove {{ backup_file }}"
+              - "/file remove {{ config_file }}"
+          ignore_errors: true
+
+        - name: Set success flag
+          set_fact:
+            backup_status: "SĖKMINGA ✅"
+            execution_log: "Failai parsiųsti į {{ backup_folder }}"
+
+        - name: Get MikroTik Identity
+          community.routeros.command:
+            commands: ["/system identity print"]
+          register: mt_identity
+          
+        - name: Get MikroTik Resources
+          community.routeros.command:
+            commands: ["/system resource print"]
+          register: mt_resource
+
+        - name: Report device info for Python
+          debug:
+            msg: 
+              identity: "{{ mt_identity.stdout[0] | default('unknown') }}"
+              resource: "{{ mt_resource.stdout[0] | default('') }}"
+
+      rescue:
+        - name: Set failure flag
+          set_fact:
+            backup_status: "NEPAVYKO ❌"
+            execution_log: "Klaida: {{ ansible_failed_result.msg | default('Nenustatyta klaida') }}"
+
